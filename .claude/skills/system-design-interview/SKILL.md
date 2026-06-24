@@ -86,15 +86,44 @@ For each endpoint include: method, path, key request params, response shape, aut
 
 ### Phase 4 — High-Level Architecture (15–20 min)
 
-Draw the component diagram verbally/in text. Use this layered structure:
+Always render a Mermaid `graph LR` diagram for the architecture. Adapt the template below — add, remove, or rename nodes to match the system. Keep it to 10–15 nodes max; move per-service detail into deep dives.
 
+```mermaid
+graph LR
+    Client(["Client\n(Web / Mobile)"])
+    CDN["CDN\n(CloudFront)"]
+    GW["API Gateway\n(Auth · Rate Limit · Route)"]
+    LB["Load Balancer"]
+
+    subgraph Services
+        SvcA["Service A"]
+        SvcB["Service B"]
+        SvcC["Service C"]
+    end
+
+    subgraph Data
+        DB[("Primary DB\n(Postgres)")]
+        Cache[("Cache\n(Redis)")]
+        Search[("Search\n(Elasticsearch)")]
+        Blob[("Object Store\n(S3)")]
+    end
+
+    Queue[["Message Queue\n(Kafka / SQS)"]]
+    Worker["Background Workers"]
+
+    Client -->|"HTTPS"| CDN
+    CDN -->|"cache miss"| GW
+    GW --> LB
+    LB --> SvcA & SvcB & SvcC
+    SvcA --> DB & Cache
+    SvcB --> Search
+    SvcC --> Blob
+    SvcA -->|"publish"| Queue
+    Queue -->|"consume"| Worker
+    Worker --> DB
 ```
-Client → CDN / API Gateway → Load Balancer → Services → Data Stores
-                                                ↕
-                                         Message Queue
-                                                ↕
-                                       Background Workers
-```
+
+Replace `Service A/B/C` with the actual services for the question (e.g. EventService, BookingService, SearchService). Label edges with the protocol or action where it adds clarity.
 
 **Components to consider:**
 - **API Gateway**: auth, rate limiting, routing, SSL termination
@@ -123,6 +152,31 @@ Naive solution: <simplest approach> — drawback: <why it fails at scale>
 Good solution: <intermediate approach> — drawback: <remaining limitation>
 Great solution: <production-grade approach> — trade-off: <cost/complexity>
 ```
+
+For each deep dive that involves a multi-step request flow, render a Mermaid `sequenceDiagram` showing the critical path through the system. Keep it to the 5–8 most meaningful steps — omit retries and error branches unless they are the point of the deep dive.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant GW as API Gateway
+    participant Svc as Service
+    participant Lock as Redis (Lock)
+    participant DB as Database
+    participant Queue as Kafka
+
+    User->>GW: POST /v1/resource
+    GW->>Svc: forward request + auth context
+    Svc->>Lock: SETNX lock_key TTL=30s
+    alt lock acquired
+        Svc->>DB: BEGIN; UPDATE status='reserved'; COMMIT
+        Svc->>Queue: publish ResourceReserved event
+        Svc-->>User: 200 OK { reservationId }
+    else lock contended
+        Svc-->>User: 409 Conflict { retryAfterMs }
+    end
+```
+
+Replace actors, participants, and steps to match the system. Use `alt/else` blocks to show the key branching decision in the flow.
 
 **Common deep-dive topics by system type:**
 
@@ -242,6 +296,18 @@ Use the matching playbook as a starting scaffold, then customize.
 - Separate availability cache vs source-of-truth DB
 - Deep dive: double-booking prevention, seat map rendering, waiting queue
 
+```mermaid
+stateDiagram-v2
+    [*] --> Available
+    Available --> OnHold: user initiates booking\n(Redis lock acquired, TTL=15min)
+    OnHold --> Reserved: payment succeeds
+    OnHold --> Available: TTL expires or user cancels
+    Reserved --> Cancelled: user cancels (refund window)
+    Reserved --> Completed: event date passes
+    Cancelled --> Available: refund processed
+    Completed --> [*]
+```
+
 ### URL Shortener / Key Generation (Bitly, Pastebin)
 - Pre-generate short codes: offline key generation service (KGS) writing to "used" table
 - Redirect: 301 (cache in browser) vs 302 (track analytics) — justify choice
@@ -275,6 +341,18 @@ Use the matching playbook as a starting scaffold, then customize.
 - Priority queues, retry with exponential backoff
 - Deep dive: exactly-once execution, distributed cron, job dependency DAG
 
+```mermaid
+stateDiagram-v2
+    [*] --> Queued: job submitted
+    Queued --> Running: worker claims job\n(optimistic lock on row)
+    Running --> Completed: success
+    Running --> Failed: unrecoverable error
+    Running --> Queued: heartbeat timeout\n(zombie detection, retries < max)
+    Failed --> Queued: manual retry or\nauto-retry with backoff
+    Completed --> [*]
+    Failed --> [*]: max retries exceeded\n(dead-letter queue)
+```
+
 ### Metrics Monitoring (Prometheus-style, Datadog)
 - Collection: pull (Prometheus scrape) vs push (StatsD, custom agent)
 - Storage: time-series DB (InfluxDB, TimescaleDB, Thanos)
@@ -302,6 +380,19 @@ Use the matching playbook as a starting scaffold, then customize.
 - Dual-write problem: outbox pattern (write to DB + outbox table in one transaction), CDC to message bus
 - External PSP integration: webhooks for async status updates
 - Deep dive: reconciliation, currency precision (integer cents), chargebacks
+
+```mermaid
+stateDiagram-v2
+    [*] --> Initiated: API call received\n(idempotency key stored)
+    Initiated --> Processing: sent to PSP
+    Processing --> Completed: PSP webhook SUCCESS
+    Processing --> Failed: PSP webhook FAILURE\nor timeout
+    Completed --> Refunded: refund requested\n(within refund window)
+    Failed --> Initiated: retry with same\nidempotency key
+    Refunded --> [*]
+    Completed --> [*]
+    Failed --> [*]: max retries exceeded
+```
 
 ---
 
@@ -355,4 +446,9 @@ When this skill is invoked with a question:
 
 5. **End with a "Key Insights" section** — 3–5 bullet points capturing the most important decisions and trade-offs, suitable for quick review before an interview.
 
-6. **Format**: Use headers, tables, and code blocks for clarity. The output should be readable as a standalone study document.
+6. **Diagrams**: Always include all three Mermaid diagram types:
+   - `graph LR` in Phase 4 — component topology, customized to the system
+   - `sequenceDiagram` in Phase 5 — critical-path flow for the hardest deep dive
+   - `stateDiagram-v2` wherever the system has a meaningful lifecycle (booking, payment, job — use the playbook templates as a base)
+
+7. **Format**: Use headers, tables, code blocks, and Mermaid diagrams for clarity. The output should be readable as a standalone study document and render correctly on GitHub.
