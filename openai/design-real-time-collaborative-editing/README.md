@@ -86,77 +86,139 @@ Op processing: 1M ops/sec → 100 app servers at 10K ops/sec each (generous head
 
 ## Phase 2 — Core Entities & Data Model
 
-```
-Entity: Document
-Key fields: doc_id (UUID), owner_id, title, created_at, updated_at, access_level (public/private)
-Storage: PostgreSQL — source of truth for metadata, ownership, ACL; low write rate, needs ACID for permission changes
+| Entity | Key Fields | Storage | Rationale |
+|--------|-----------|---------|-----------|
+| `Document` | `doc_id`, `owner_id`, `title`, `access_level`, `created_at`, `updated_at` | PostgreSQL | Low write rate, needs ACID for ownership and permission changes |
+| `DocumentSnapshot` | `snapshot_id`, `doc_id`, `version`, `content`, `created_at` | Object Store (S3/GCS) | Large blobs written infrequently; cheap at scale, served via CDN |
+| `Operation` | `op_id`, `doc_id`, `session_id`, `version`, `op_type`, `position`, `content`, `timestamp` | Cassandra | Append-only, time-ordered, massive write throughput; partitioned by `doc_id` |
+| `User` | `user_id`, `email`, `display_name`, `avatar_url`, `created_at` | PostgreSQL | Low-cardinality, relational ownership and permissions, needs ACID |
+| `Collaborator` | `doc_id`, `user_id`, `role`, `invited_at`, `invited_by` | PostgreSQL | Small join table with foreign key integrity against `Document` and `User` |
+| `Session` | `session_id`, `doc_id`, `user_id`, `websocket_server_id`, `cursor_position`, `last_heartbeat` | Redis | Ephemeral with TTL-based expiry (30s without heartbeat); sub-ms reads for presence broadcast |
 
-Entity: DocumentSnapshot
-Key fields: snapshot_id, doc_id, version (monotonic integer), content (full serialized state), created_at
-Storage: Object Store (S3/GCS) — large blobs, infrequently read, cheap at scale; version is checkpointed every N ops
-
-Entity: Operation
-Key fields: op_id (UUID), doc_id, client_id, session_id, version (sequence number at time of submit), op_type (insert/delete/retain), position, content, timestamp
-Storage: Apache Cassandra — append-only, time-ordered, massive write throughput; partition key = doc_id, clustering key = version; designed for exactly this write pattern
-
-Entity: User
-Key fields: user_id, email, display_name, avatar_url, created_at
-Storage: PostgreSQL — low-cardinality, relational (ownership, permissions), ACID guarantees for account ops
-
-Entity: Collaborator (ACL join)
-Key fields: doc_id, user_id, role (viewer/editor/owner), invited_at, invited_by
-Storage: PostgreSQL — small table, JOIN with Document and User; foreign key integrity matters
-
-Entity: Session (presence)
-Key fields: session_id, doc_id, user_id, websocket_server_id, cursor_position, selection_range, color, last_heartbeat
-Storage: Redis — ephemeral, TTL-based expiry (session expires if no heartbeat in 30s), sub-ms read for presence broadcast; NOT persisted to disk
-```
+`Document` and `Collaborator` are tightly coupled — every permission check joins these two tables, so co-locating them in PostgreSQL avoids cross-store lookups on the read path. `Operation` references `doc_id` as its Cassandra partition key, meaning the hot path (op persist → snapshot catch-up) never touches PostgreSQL. `Session` is intentionally non-durable: if Redis restarts, sessions are rebuilt on the next client heartbeat, which happens within 30 seconds.
 
 ---
 
 ## Phase 3 — API Design
 
-### REST Endpoints (document lifecycle)
+### Summary
 
-```
-POST   /v1/documents
-  Body:    { title: string, access_level: "private" | "public" }
-  Response: { doc_id, title, owner_id, created_at }
-  Auth:    Bearer token required
-  Notes:   Creates empty document at version 0
+| # | Method | Path | Purpose | Auth |
+|---|--------|------|---------|------|
+| 1 | `POST` | `/v1/documents` | Create a new empty document | Bearer token |
+| 2 | `GET` | `/v1/documents/:doc_id` | Fetch document metadata and snapshot pointer | Viewer or editor |
+| 3 | `POST` | `/v1/documents/:doc_id/collaborators` | Invite a collaborator with a role | Owner only |
+| 4 | `GET` | `/v1/documents/:doc_id/operations` | Fetch ops since a given version (catch-up) | Viewer or editor |
+| 5 | `WS` | `/v1/documents/:doc_id/session` | Real-time editing session | Bearer token (upgrade header) |
 
-GET    /v1/documents/:doc_id
-  Response: { doc_id, title, owner_id, latest_version, snapshot_url, collaborators[] }
-  Auth:    Bearer token; validates viewer or editor role
-  Notes:   Returns pointer to latest snapshot + version; client fetches snapshot from S3 URL
+---
 
-POST   /v1/documents/:doc_id/collaborators
-  Body:    { user_id, role: "viewer" | "editor" }
-  Response: { collaborator_id, doc_id, user_id, role }
-  Auth:    Owner only
+**`POST /v1/documents`** — _Create a new empty document at version 0_
 
-GET    /v1/documents/:doc_id/operations?since_version=N
-  Response: { operations: [{ op_id, version, op_type, position, content, client_id }] }
-  Auth:    Viewer or editor role
-  Notes:   Used on reconnect to catch up; returns ops since a given version
+Request:
+```json
+{
+  "title": "Untitled Document",
+  "access_level": "private"
+}
 ```
 
-### WebSocket Endpoint (real-time editing)
-
+Response `201`:
+```json
+{
+  "doc_id": "d1a2b3c4-...",
+  "title": "Untitled Document",
+  "owner_id": "u9f8e7d6-...",
+  "created_at": "2026-06-24T10:00:00Z"
+}
 ```
-WS     /v1/documents/:doc_id/session
-  Upgrade headers: Authorization: Bearer <token>
 
-  Client → Server messages:
-    { type: "op", client_id, doc_version, op: { op_type, position, content } }
-    { type: "cursor", position, selection_range }
-    { type: "heartbeat" }
+Error cases: `400` (invalid access_level), `401` (missing token)
 
-  Server → Client messages:
-    { type: "op_ack", op_id, server_version }
-    { type: "op_broadcast", op_id, server_version, client_id, op: { ... } }
-    { type: "presence_update", sessions: [{ user_id, cursor_position, color }] }
-    { type: "error", code, message }
+---
+
+**`GET /v1/documents/:doc_id`** — _Fetch document metadata, latest snapshot URL, and collaborator list_
+
+Response `200`:
+```json
+{
+  "doc_id": "d1a2b3c4-...",
+  "title": "Q3 Planning",
+  "latest_version": 5000,
+  "snapshot_url": "https://cdn.example.com/snapshots/d1a2b3c4/v5000",
+  "collaborators": [
+    { "user_id": "u9f8e7d6-...", "role": "owner" }
+  ]
+}
+```
+
+Error cases: `401`, `403` (insufficient role), `404`
+
+---
+
+**`POST /v1/documents/:doc_id/collaborators`** — _Invite a user as viewer or editor_
+
+Request:
+```json
+{
+  "user_id": "uaabbcc-...",
+  "role": "editor"
+}
+```
+
+Response `201`:
+```json
+{
+  "doc_id": "d1a2b3c4-...",
+  "user_id": "uaabbcc-...",
+  "role": "editor",
+  "invited_at": "2026-06-24T10:05:00Z"
+}
+```
+
+Error cases: `400` (invalid role), `401`, `403` (non-owner), `409` (already a collaborator)
+
+---
+
+**`GET /v1/documents/:doc_id/operations?since_version=N`** — _Fetch delta ops since a snapshot version for catch-up on reconnect_
+
+Response `200`:
+```json
+{
+  "operations": [
+    {
+      "op_id": "op-uuid-...",
+      "version": 5001,
+      "op_type": "insert",
+      "position": 42,
+      "content": "hello",
+      "client_id": "c-uuid-..."
+    }
+  ]
+}
+```
+
+Error cases: `400` (missing since_version), `401`, `403`
+
+---
+
+**`WS /v1/documents/:doc_id/session`** — _Persistent WebSocket session for real-time editing and presence_
+
+Upgrade: `Authorization: Bearer <token>`
+
+Client → Server messages:
+```json
+{ "type": "op", "client_id": "c-uuid-...", "doc_version": 42, "op": { "op_type": "insert", "position": 100, "content": "e" } }
+{ "type": "cursor", "position": 100, "selection_range": [95, 100] }
+{ "type": "heartbeat" }
+```
+
+Server → Client messages:
+```json
+{ "type": "op_ack", "op_id": "op-uuid-...", "server_version": 47 }
+{ "type": "op_broadcast", "op_id": "op-uuid-...", "server_version": 47, "client_id": "c-uuid-...", "op": { "op_type": "insert", "position": 105, "content": "e" } }
+{ "type": "presence_update", "sessions": [{ "user_id": "u9f8e7d6-...", "cursor_position": 87, "color": "#e63946" }] }
+{ "type": "error", "code": "insufficient_permissions", "message": "Editor role required to submit ops" }
 ```
 
 ---

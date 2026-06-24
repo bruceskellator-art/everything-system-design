@@ -72,116 +72,112 @@ A production reliability layer that sits between client applications and LLM inf
 
 ## Phase 2 — Core Entities & Data Model
 
-```
-Entity: GuardrailPolicy
-Key fields: policy_id (UUID), version (semver), rules: [{rule_id, type: [content|injection|pii], threshold, action: [block|sanitize|flag]}], created_at, published_at, retired_at
-Storage: PostgreSQL — strong consistency required; policy changes are infrequent writes with many consistent reads. Cached in Redis after load.
+| Entity | Key Fields | Storage | Rationale |
+|--------|-----------|---------|-----------|
+| `GuardrailPolicy` | `policy_id`, `version`, `rules[]`, `published_at`, `retired_at` | PostgreSQL | Infrequent writes with strong consistency; cached in Redis after load |
+| `RequestContext` | `request_id`, `tenant_id`, `prompt_hash`, `model_target`, `timestamp`, `guardrail_input_result` | Cassandra | Append-only audit trail at 50K RPS; partitioned by `(tenant_id, date)` for time-range queries |
+| `GuardrailDecision` | `decision_id`, `request_id`, `phase`, `classifier_scores`, `action`, `latency_ms`, `policy_version` | Cassandra | Co-located with `RequestContext` on same partition key for locality and full audit trail joins |
+| `CircuitBreakerState` | `endpoint_id`, `state`, `failure_count`, `error_rate_1m`, `last_state_change`, `next_probe_at` | Redis | Sub-ms read/write required on every request path; ephemeral and rebuilt from metrics on failure |
+| `FallbackCacheEntry` | `cache_key`, `response_text`, `model_used`, `quality_score`, `hit_count`, `created_at` | Redis (hot) + S3 (cold) | Semantic cache needs LRU eviction in Redis; S3 provides durability for high-quality entries |
+| `ModelEndpoint` | `endpoint_id`, `model_family`, `priority_tier`, `cost_per_token`, `health_status`, `avg_latency_p99_ms` | PostgreSQL | Low cardinality (< 100 rows); config data requiring strong consistency |
+| `AuditLog` | `log_id`, `request_id`, `tenant_id`, `event_type`, `payload_hash`, `outcome`, `timestamp` | Kafka → S3 (via Flink) | Write-once append log; compliance requires immutability and long retention with zero hot-path blocking |
 
-Entity: RequestContext
-Key fields: request_id (UUID), tenant_id, user_id_hash, prompt_hash (SHA-256), model_target, timestamp, input_tokens, guardrail_input_result: {policy_version, violations[], action_taken}, routing_decision: {primary_model, fallback_tier}
-Storage: Apache Cassandra — append-only audit trail with high write throughput (50K RPS), time-ordered by tenant+timestamp partition key, TTL for hot/cold tiering
-
-Entity: GuardrailDecision
-Key fields: decision_id (UUID), request_id (FK), phase: [input|output], classifier_scores: {harm_score, injection_score, pii_score}, policy_version, action: [allow|block|sanitize|flag], latency_ms, model_version
-Storage: Cassandra alongside RequestContext — same partition key for locality, enables full audit trail joins by request_id
-
-Entity: CircuitBreakerState
-Key fields: endpoint_id (model + region), state: [closed|open|half-open], failure_count, success_count, last_state_change, next_probe_at, error_rate_1m
-Storage: Redis — sub-ms read/write required for every request path; state is ephemeral (rebuilt from metrics if Redis fails)
-
-Entity: FallbackCacheEntry
-Key fields: cache_key (semantic hash of prompt + model_config), response_text, model_used, created_at, hit_count, quality_score
-Storage: Redis (hot, LRU eviction) backed by S3 for durable cold storage — semantic cache trades exact match for vector similarity; quality_score gates whether cached responses are served
-
-Entity: ModelEndpoint
-Key fields: endpoint_id, model_family, model_version, region, priority_tier (0=primary, 1=fallback-fast, 2=fallback-small, 3=static), max_tokens, cost_per_token, health_status, avg_latency_p99_ms
-Storage: PostgreSQL — low cardinality (< 100 endpoints), config data with strong consistency
-
-Entity: AuditLog
-Key fields: log_id, request_id, tenant_id, timestamp, event_type: [input_checked|output_checked|fallback_triggered|circuit_opened|policy_updated], payload_hash, actor, outcome
-Storage: Kafka (streaming) → S3 (durable cold) via Flink — write-once append log; compliance requires immutability and long retention
-```
+`RequestContext` and `GuardrailDecision` share the same Cassandra partition key so a full per-request audit trail (context + both guardrail phases) can be read in a single partition scan without cross-node joins. `CircuitBreakerState` is intentionally ephemeral — if Redis fails, the Router falls back to PostgreSQL for policy reads and reconstructs CB counters from in-memory state, preventing a Redis outage from cascading into a routing failure. `FallbackCacheEntry` uses a semantic (vector-similarity) key rather than an exact hash, so the `quality_score` field — populated by an LLM judge or human preference signal — gates whether a cached response is safe to serve to a new but similar prompt.
 
 ---
 
 ## Phase 3 — API Design
 
-### 1. Submit Inference Request (primary entry point)
+### Summary
 
-```
-POST /v1/inference
+| # | Method | Path | Purpose | Auth |
+|---|--------|------|---------|------|
+| 1 | `POST` | `/v1/inference` | Submit inference request with guardrail enforcement and fallback | API key |
+| 2 | `POST` | `/v1/guardrail/check` | Standalone guardrail pre-flight check on arbitrary text | API key |
+| 3 | `GET` | `/v1/circuit-breakers` | Get current circuit breaker state for all model endpoints | Operator |
+| 4 | `PUT` | `/v1/guardrail/policies/:policy_id/publish` | Publish a new guardrail policy version with rollout strategy | Admin |
+| 5 | `GET` | `/v1/audit/requests/:request_id` | Retrieve full audit trail for a specific request | Compliance |
 
-Headers: Authorization: Bearer <api_key>
-         X-Request-Id: <client-idempotency-key>
-         X-Tenant-Id: <tenant>
+---
 
-Body: {
-  "model": "claude-opus-4",          // preferred model
-  "messages": [...],                  // conversation turns
+**`POST /v1/inference`** — _Submit an inference request; enforces input/output guardrails and triggers fallback cascade as needed_
+
+Request:
+```json
+{
+  "model": "claude-opus-4",
+  "messages": [{ "role": "user", "content": "..." }],
   "max_tokens": 1024,
   "stream": true,
-  "guardrail_profile": "strict",      // policy profile name
+  "guardrail_profile": "strict",
   "fallback_policy": {
     "enabled": true,
-    "max_fallback_tier": 2,           // 0=primary only, 2=allow small model
-    "latency_sla_ms": 1500            // triggers fallback if exceeded
+    "max_fallback_tier": 2,
+    "latency_sla_ms": 1500
   }
 }
+```
 
-Response (stream=true): SSE stream
-  data: {"type": "content_block_delta", "delta": {"text": "..."}}
-  data: {"type": "guardrail_event", "phase": "output", "action": "allow"}
-  data: {"type": "message_stop", "fallback_used": false, "model_used": "claude-opus-4"}
+Response `200` (stream=true — SSE events):
+```json
+{ "type": "content_block_delta", "delta": { "text": "..." } }
+{ "type": "guardrail_event", "phase": "output", "action": "allow" }
+{ "type": "message_stop", "fallback_used": false, "model_used": "claude-opus-4" }
+```
 
-Response (stream=false): {
+Response `200` (stream=false):
+```json
+{
   "id": "req_...",
   "content": "...",
   "model_used": "claude-opus-4",
-  "guardrail_result": {"input": "allow", "output": "allow"},
+  "guardrail_result": { "input": "allow", "output": "allow" },
   "fallback_used": false,
-  "usage": {"input_tokens": 512, "output_tokens": 243}
+  "usage": { "input_tokens": 512, "output_tokens": 243 }
 }
-
-Auth: Required (API key → tenant_id resolution)
 ```
 
-### 2. Guardrail Check (standalone, for pre-flight validation)
+Error cases: `400` (input blocked by guardrail), `401` (invalid API key), `429` (rate limit exceeded), `503` (all model tiers unavailable)
 
-```
-POST /v1/guardrail/check
+---
 
-Body: {
-  "text": "...",             // text to inspect
-  "phase": "input",          // "input" | "output"
-  "policy_version": "2.4.1"  // optional; defaults to current published
+**`POST /v1/guardrail/check`** — _Standalone guardrail check for pre-flight validation of arbitrary text_
+
+Request:
+```json
+{
+  "text": "...",
+  "phase": "input",
+  "policy_version": "2.4.1"
 }
+```
 
-Response: {
-  "decision": "allow" | "block" | "sanitize",
-  "violations": [
-    {"rule_id": "harm-001", "score": 0.87, "category": "violence"}
-  ],
-  "sanitized_text": "...",   // populated if decision="sanitize"
+Response `200`:
+```json
+{
+  "decision": "sanitize",
+  "violations": [{ "rule_id": "harm-001", "score": 0.87, "category": "violence" }],
+  "sanitized_text": "...",
   "latency_ms": 18,
   "policy_version": "2.4.1"
 }
-
-Auth: Required
 ```
 
-### 3. Get Circuit Breaker Status
+Error cases: `400` (missing or invalid `phase`), `401` (unauthorized), `404` (policy version not found)
 
-```
-GET /v1/circuit-breakers
+---
 
-Response: {
+**`GET /v1/circuit-breakers`** — _Get current circuit breaker state for all registered model endpoints_
+
+Response `200`:
+```json
+{
   "endpoints": [
     {
       "endpoint_id": "claude-opus-4-us-east-1",
       "state": "closed",
       "error_rate_1m": 0.002,
-      "p99_latency_ms": 380,
-      "next_probe_at": null
+      "p99_latency_ms": 380
     },
     {
       "endpoint_id": "claude-haiku-4-us-east-1",
@@ -191,52 +187,57 @@ Response: {
     }
   ]
 }
-
-Auth: Required (operator-level scope)
 ```
 
-### 4. Publish Guardrail Policy
+Error cases: `401` (unauthorized), `403` (insufficient scope — requires operator-level)
 
-```
-PUT /v1/guardrail/policies/:policy_id/publish
+---
 
-Body: {
+**`PUT /v1/guardrail/policies/:policy_id/publish`** — _Publish a new guardrail policy version with an optional canary or shadow rollout strategy_
+
+Request:
+```json
+{
   "version": "2.5.0",
   "rules": [
-    {"rule_id": "harm-001", "type": "content", "threshold": 0.75, "action": "block"},
-    {"rule_id": "inject-001", "type": "injection", "threshold": 0.60, "action": "sanitize"}
+    { "rule_id": "harm-001", "type": "content", "threshold": 0.75, "action": "block" },
+    { "rule_id": "inject-001", "type": "injection", "threshold": 0.60, "action": "sanitize" }
   ],
-  "rollout_strategy": "canary",   // "immediate" | "canary" | "shadow"
+  "rollout_strategy": "canary",
   "canary_percentage": 5
 }
+```
 
-Response: {
+Response `200`:
+```json
+{
   "policy_id": "...",
   "version": "2.5.0",
   "state": "canary_rollout",
   "canary_percentage": 5
 }
-
-Auth: Required (admin scope)
 ```
 
-### 5. Get Audit Trail for Request
+Error cases: `400` (invalid rule schema), `401` (unauthorized), `403` (requires admin scope), `409` (version already published)
 
-```
-GET /v1/audit/requests/:request_id
+---
 
-Response: {
+**`GET /v1/audit/requests/:request_id`** — _Retrieve the full guardrail and routing audit trail for a specific request_
+
+Response `200`:
+```json
+{
   "request_id": "...",
   "tenant_id": "...",
   "timestamp": "2026-06-24T14:00:00Z",
-  "input_guardrail": {"action": "allow", "latency_ms": 22, "policy_version": "2.4.1"},
-  "output_guardrail": {"action": "sanitize", "violations": [...], "latency_ms": 19},
-  "routing": {"primary_model": "claude-opus-4", "fallback_used": false},
+  "input_guardrail": { "action": "allow", "latency_ms": 22, "policy_version": "2.4.1" },
+  "output_guardrail": { "action": "sanitize", "violations": ["..."], "latency_ms": 19 },
+  "routing": { "primary_model": "claude-opus-4", "fallback_used": false },
   "model_used": "claude-opus-4"
 }
-
-Auth: Required (compliance/operator scope)
 ```
+
+Error cases: `401` (unauthorized), `403` (requires compliance/operator scope), `404` (request ID not found)
 
 ---
 

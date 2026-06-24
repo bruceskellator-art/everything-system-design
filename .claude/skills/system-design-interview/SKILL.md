@@ -47,13 +47,16 @@ Always cover these axes and assign concrete numbers:
 
 ### Phase 2 — Core Entities & Data Model (5 min)
 
-List 4–7 core entities with their key fields. Justify storage choices.
+List 4–7 core entities in a **table**, one row per entity. Keep field lists concise — 3–6 key fields only, no exhaustive schemas. The Rationale column is mandatory: one sentence on why this storage engine fits.
 
-```
-Entity: <Name>
-Key fields: id, <field1>, <field2>, timestamps
-Storage: <SQL/NoSQL/Object Store> — because <reason>
-```
+| Entity | Key Fields | Storage | Rationale |
+|--------|-----------|---------|-----------|
+| `<Name>` | `id`, `field1`, `field2`, `created_at` | PostgreSQL | Strong consistency needed; low write volume |
+| `<Name>` | `id`, `user_id`, `payload`, `ts` | Cassandra | Append-only, time-ordered, 50K+ RPS writes |
+| `<Name>` | `key` → `value`, `ttl` | Redis | Sub-ms lookup; ephemeral — rebuilt on failure |
+| `<Name>` | `blob_key`, `size_bytes`, `content_type` | S3 | Binary blobs; CDN-served; object store fits naturally |
+
+Add a brief paragraph after the table for any non-obvious cross-entity relationships or access patterns that drive the storage choices (e.g. "RequestContext and GuardrailDecision share a Cassandra partition key so audit joins are local reads").
 
 **Storage selection heuristics:**
 - Relational (PostgreSQL): strong consistency, complex joins, transactions (bookings, payments, user accounts)
@@ -69,18 +72,44 @@ Storage: <SQL/NoSQL/Object Store> — because <reason>
 
 ### Phase 3 — API Design (5 min)
 
-Define the 3–5 most critical REST (or gRPC/WebSocket) endpoints. Map each endpoint to a functional requirement.
+Start with a **summary table** — one row per endpoint, scannable at a glance:
 
-```
-POST   /v1/<resource>           → create
-GET    /v1/<resource>/:id       → read single
-GET    /v1/<resource>?params    → list/search
-PUT    /v1/<resource>/:id       → update
-DELETE /v1/<resource>/:id       → delete
-WS     /v1/<resource>/stream    → real-time
+| # | Method | Path | Purpose | Auth |
+|---|--------|------|---------|------|
+| 1 | `POST` | `/v1/<resource>` | Create … | API key |
+| 2 | `GET` | `/v1/<resource>/:id` | Fetch … | Bearer JWT |
+| 3 | `GET` | `/v1/<resource>?params` | Search/list … | Bearer JWT |
+| 4 | `WS` | `/v1/<resource>/stream` | Real-time … | Bearer JWT |
+
+Then expand **each endpoint** as a card using this format:
+
+---
+**`POST /v1/<resource>`** — _one-line purpose_
+
+Request:
+```json
+{
+  "field1": "string",
+  "field2": 123
+}
 ```
 
-For each endpoint include: method, path, key request params, response shape, auth requirement.
+Response `200`:
+```json
+{
+  "id": "uuid",
+  "status": "created"
+}
+```
+
+Error cases: `400 Bad Request` (validation), `409 Conflict` (duplicate), `429 Too Many Requests`
+
+---
+
+Rules:
+- Keep request/response examples tight — 3–6 fields, no exhaustive schemas
+- Note the single most important error case per endpoint
+- For streaming endpoints (SSE/WebSocket), show the event message shape, not HTTP req/res
 
 ---
 
@@ -452,3 +481,5 @@ When this skill is invoked with a question:
    - `stateDiagram-v2` wherever the system has a meaningful lifecycle (booking, payment, job — use the playbook templates as a base)
 
 7. **Format**: Use headers, tables, code blocks, and Mermaid diagrams for clarity. The output should be readable as a standalone study document and render correctly on GitHub.
+   - Phase 2 **must** use the entity table format — never use flat `Entity: / Key fields: / Storage:` text blocks
+   - Phase 3 **must** open with the summary table, then expand each endpoint as a card with separate Request / Response JSON blocks
